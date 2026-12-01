@@ -28,6 +28,7 @@ constexpr wchar_t kWndClass[] = L"PhotoWidgetIosCardWnd";
 constexpr wchar_t kRunRegPath[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t kRunValueName[] = L"PhotoWidget";
 constexpr UINT_PTR kTimerGif = 1;
+constexpr UINT kMsgReattach = WM_APP + 1;
 constexpr int kMinSize = 80;
 constexpr int kResizeBorder = 10;
 
@@ -97,6 +98,9 @@ struct WidgetCard {
 
 HINSTANCE g_hInst = nullptr;
 HWND g_desktopOwner = nullptr;
+UINT g_msgTaskbarCreated = 0;
+HWINEVENTHOOK g_fgHook = nullptr;
+bool g_reattaching = false;
 IWICImagingFactory* g_wicFactory = nullptr;
 ID2D1Factory* g_d2dFactory = nullptr;
 std::vector<std::unique_ptr<WidgetCard>> g_cards;
@@ -139,7 +143,23 @@ std::wstring GetExeDirPath() {
 HWND FindDesktopOwnerWindow() {
     HWND progman = FindWindowW(L"Progman", L"Program Manager");
     if (!progman) progman = FindWindowW(L"Progman", nullptr);
+    if (progman && FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr)) {
+        return progman;
+    }
+    HWND worker = nullptr;
+    while ((worker = FindWindowExW(nullptr, worker, L"WorkerW", nullptr)) != nullptr) {
+        if (FindWindowExW(worker, nullptr, L"SHELLDLL_DefView", nullptr)) {
+            return worker;
+        }
+    }
     return progman;
+}
+
+bool IsDesktopWindow(HWND hwnd) {
+    if (!hwnd) return false;
+    WCHAR cls[64]{};
+    if (GetClassNameW(hwnd, cls, 64) <= 0) return false;
+    return wcscmp(cls, L"Progman") == 0 || wcscmp(cls, L"WorkerW") == 0;
 }
 
 bool IsAutoStartEnabled() {
@@ -519,6 +539,7 @@ WidgetCard* FindCardByHwnd(HWND hwnd) {
 }
 
 WidgetCard* SpawnCard(int x, int y, int w, int h, bool locked, std::wstring const& photoPath);
+void ReattachCardsToDesktopIfNeeded(bool forceZOrder = false);
 
 void ResizeCard(WidgetCard& card, int newW, int newH) {
     card.w = std::max(kMinSize, newW);
@@ -755,9 +776,82 @@ LRESULT CALLBACK CardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 DragFinish(hDrop);
             }
             return 0;
+
+        case kMsgReattach:
+            ReattachCardsToDesktopIfNeeded(true);
+            return 0;
+
+        default:
+            if (g_msgTaskbarCreated && msg == g_msgTaskbarCreated) {
+                // Defer out of current WndProc so replacing HWNDs never destroys the active dispatch target
+                PostMessageW(hwnd, kMsgReattach, 0, 0);
+                return 0;
+            }
+            break;
     }
 
     return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+HWND CreateCardHwnd(WidgetCard const& card) {
+    HWND hwnd = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        kWndClass, L"", WS_POPUP | WS_VISIBLE,
+        card.x, card.y, card.w, card.h,
+        g_desktopOwner, nullptr, g_hInst, nullptr);
+    if (!hwnd) return nullptr;
+
+    if (g_allowDarkWnd) g_allowDarkWnd(hwnd, TRUE);
+    if (g_setWindowTheme) g_setWindowTheme(hwnd, L"DarkMode_Explorer", nullptr);
+    DragAcceptFiles(hwnd, TRUE);
+    return hwnd;
+}
+
+void RecreateCardWindow(WidgetCard& card) {
+    HWND oldHwnd = card.hwnd;
+    if (oldHwnd) KillTimer(oldHwnd, kTimerGif);
+
+    HWND newHwnd = CreateCardHwnd(card);
+    if (!newHwnd) return;
+
+    card.hwnd = newHwnd;
+    RenderCard(card);
+    SetWindowPos(newHwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (!card.gifFrames.empty()) {
+        SetTimer(newHwnd, kTimerGif, card.gifFrames[card.gifIndex].delayMs, nullptr);
+    }
+    if (oldHwnd) DestroyWindow(oldHwnd);
+}
+
+void ReattachCardsToDesktopIfNeeded(bool forceZOrder) {
+    if (g_reattaching || g_cards.empty()) return;
+    g_reattaching = true;
+
+    HWND currentOwner = FindDesktopOwnerWindow();
+    bool ownerLost = (g_desktopOwner && !IsWindow(g_desktopOwner));
+    bool ownerChanged = currentOwner && (currentOwner != g_desktopOwner);
+    if (ownerLost || ownerChanged) {
+        g_desktopOwner = currentOwner;
+        for (auto const& c : g_cards) {
+            RecreateCardWindow(*c);
+        }
+    } else if (forceZOrder) {
+        for (auto const& c : g_cards) {
+            if (c->hwnd) {
+                SetWindowPos(c->hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
+    }
+
+    g_reattaching = false;
+}
+
+void CALLBACK ForegroundWinEventProc(
+    HWINEVENTHOOK, DWORD, HWND hwnd, LONG idObject, LONG, DWORD, DWORD) {
+    if (idObject != OBJID_WINDOW) return;
+    if ((g_desktopOwner && !IsWindow(g_desktopOwner)) || !g_desktopOwner || IsDesktopWindow(hwnd)) {
+        ReattachCardsToDesktopIfNeeded(IsDesktopWindow(hwnd));
+    }
 }
 
 WidgetCard* SpawnCard(int x, int y, int w, int h, bool locked, std::wstring const& photoPath) {
@@ -769,19 +863,12 @@ WidgetCard* SpawnCard(int x, int y, int w, int h, bool locked, std::wstring cons
     card->locked = locked;
     card->photoPath = photoPath;
 
-    if (!g_desktopOwner) g_desktopOwner = FindDesktopOwnerWindow();
+    if (!g_desktopOwner || !IsWindow(g_desktopOwner)) g_desktopOwner = FindDesktopOwnerWindow();
 
-    // Owned by Progman keeps layered cards visible on Win+D while staying behind normal app windows
-    HWND hwnd = CreateWindowExW(
-        WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-        kWndClass, L"", WS_POPUP | WS_VISIBLE,
-        card->x, card->y, card->w, card->h,
-        g_desktopOwner, nullptr, g_hInst, nullptr);
+    // Owned by Progman/desktop WorkerW keeps layered cards visible on Win+D while staying behind normal apps
+    HWND hwnd = CreateCardHwnd(*card);
     if (!hwnd) return nullptr;
 
-    if (g_allowDarkWnd) g_allowDarkWnd(hwnd, TRUE);
-    if (g_setWindowTheme) g_setWindowTheme(hwnd, L"DarkMode_Explorer", nullptr);
-    DragAcceptFiles(hwnd, TRUE);
     card->hwnd = hwnd;
     WidgetCard* raw = card.get();
     g_cards.push_back(std::move(card));
@@ -843,12 +930,21 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     wc.lpszClassName = kWndClass;
     RegisterClassExW(&wc);
 
+    g_msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    g_fgHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
+                               nullptr, ForegroundWinEventProc, 0, 0, WINEVENT_OUTOFCONTEXT);
+
     LoadConfigOrDefault();
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
+    }
+
+    if (g_fgHook) {
+        UnhookWinEvent(g_fgHook);
+        g_fgHook = nullptr;
     }
 
     SaveConfig();
